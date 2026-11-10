@@ -1,9 +1,53 @@
-const cookies = PropertiesService.getScriptProperties().getProperty("cookie");
-const webhook_url = PropertiesService.getScriptProperties().getProperty("webhook");
+const globalConfig = {
+	discord: {
+		enabled: false, // webhook url is read from the "webhook" script property
+		username: "GOG GDS",
+		avatar_url: undefined, // optional, e.g. "https://i.imgur.com/xxxxx.png"
+	},
+	telegram: {
+		enabled: true, // token and chat id are read from the "telegram_token" and "telegram_chat_id" script properties
+	},
+};
+/* You can configure config from above rest is script code. */
+const script_properties = PropertiesService.getScriptProperties();
+const cookies = script_properties.getProperty("cookie");
+const webhook_url = script_properties.getProperty("webhook");
+const telegram_token = script_properties.getProperty("telegram_token");
+const telegram_chat_id = script_properties.getProperty("telegram_chat_id");
+const telegram_thread_id = script_properties.getProperty("telegram_thread_id"); // optional, topic id in groups with topics enabled
 const claim_url = "https://www.gog.com/giveaway/claim";
 const user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36";
-// Settings
+/**
+ * Log lines collected during the run, sent by sendLogs() at the end of the run.
+ * @type {string[]}
+ */
+const log_buffer = [];
+/** Set when at least one line of the run was logged with notify = true. */
+let notify_run = false;
 
+/**
+ * Logs a message to the execution log and queues it for the end-of-run report.
+ * Telegram receives the report every run, silently unless notify = true was logged.
+ * Discord only receives the report when notify = true was logged.
+ * @param {string} message
+ * @param {boolean} [notify=false] mark this run as worth a push notification
+ */
+function log_all(message, notify = false) {
+	Logger.log(message);
+	log_buffer.push(message);
+	if (notify) notify_run = true;
+}
+/**
+ * Sends everything collected with log_all() as a single message.
+ */
+function sendLogs() {
+	if (log_buffer.length === 0) return;
+	const message = log_buffer.join("\n");
+	const notify = notify_run;
+	log_buffer.length = 0;
+	notify_run = false;
+	sendMessage(message, notify);
+}
 /**
  * Extracts cookies from a Set-Cookie header.
  * @param {string | string[]} setCookieHeader
@@ -18,7 +62,7 @@ function extractCookies(setCookieHeader) {
 	return undefined;
 }
 /**
- * Makes a request to claim url and sends response to webhook.
+ * Makes a request to claim url and logs the outcome.
  */
 function fetchClaim() {
 	/**
@@ -38,42 +82,65 @@ function fetchClaim() {
 	let response_cookies = response.getAllHeaders()["Set-Cookie"];
 	switch (response_code) {
 		case 409:
-			Logger.log("Already claimed.");
+			log_all("Already claimed.");
 			break;
 		case 404:
-			Logger.log("No giveaway is present.");
+			log_all("No giveaway is present.");
 			break;
 		case 401:
-			Logger.log("Unauthorized");
-			sendMessage("Got: `Unauthorized` response please reinput your tokens.");
+			log_all("Got: `Unauthorized` response please reinput your tokens.", true);
 			break;
 		case 201:
-			Logger.log("Claimed a game!");
-			sendMessage("Claimed a game!");
+			log_all("Claimed a game!", true);
 			toggleNewsletter();
-			// Utilities.sleep(1000); // testing..
 			break;
 		default:
-			Logger.log("Unexpected");
-			sendMessage(`Got: \`Unexpected\` please report this issue at github repo\nCode: ${response_code}\nResponse: ${response_str}`);
+			log_all(`Got: \`Unexpected\` please report this issue at github repo\nCode: ${response_code}\nResponse: ${response_str}`);
 			break;
 	}
 	let cookies_new = extractCookies(response_cookies);
 	if (!cookies_new) {
-		Logger.log("Couldn't get new cookies");
-		sendMessage("Couldn't refresh cookies.");
+		log_all("Couldn't refresh cookies.");
 		return;
 	}
-	PropertiesService.getScriptProperties().setProperty("cookie", cookies_new);
-	Logger.log("Refreshed cookies successfully.");
+	script_properties.setProperty("cookie", cookies_new);
+	log_all("Refreshed cookies successfully.");
+}
+/**
+ * Returns true when discord is enabled and has a webhook url.
+ * @returns {boolean}
+ */
+function isDiscordReady() {
+	return Boolean(globalConfig.discord.enabled && webhook_url);
+}
+/**
+ * Returns true when telegram is enabled and has both a token and a chat id.
+ * @returns {boolean}
+ */
+function isTelegramReady() {
+	return Boolean(globalConfig.telegram.enabled && telegram_token && telegram_chat_id);
+}
+/**
+ * Sends a message to the enabled notification channels.
+ * Telegram always receives it, silently (no sound) when notify is false.
+ * Discord has no silent mode so it only receives it when notify is true.
+ * Messages use Discord-style markdown; inline `code` spans are converted for Telegram.
+ * @param {string} data
+ * @param {boolean} [notify=true] whether the message should trigger a push notification
+ */
+function sendMessage(data, notify = true) {
+	if (isDiscordReady() && notify) sendDiscordMessage(data);
+	if (isTelegramReady()) sendTelegramMessage(data, !notify);
+	return;
 }
 /**
  * Sends a message to discord webhook.
  * @param {string} data
  */
-function sendMessage(data) {
+function sendDiscordMessage(data) {
 	let payload = JSON.stringify({
-		username: "GOG GDS",
+		username: globalConfig.discord.username,
+		avatar_url: globalConfig.discord.avatar_url,
 		content: data,
 	});
 	/**
@@ -85,17 +152,73 @@ function sendMessage(data) {
 		payload: payload,
 		muteHttpExceptions: true,
 	};
-	UrlFetchApp.fetch(webhook_url, options);
+	const response = UrlFetchApp.fetch(webhook_url, options);
+	if (response.getResponseCode() >= 400) {
+		Logger.log("Discord request failed: " + response.getContentText());
+	}
 	return;
+}
+/**
+ * Sends a message to a telegram chat via the bot api.
+ * @param {string} data
+ * @param {boolean} [silent=false] deliver without sound (telegram's disable_notification)
+ */
+function sendTelegramMessage(data, silent = false) {
+	const telegram_url = `https://api.telegram.org/bot${telegram_token}/sendMessage`;
+	let payload = JSON.stringify({
+		chat_id: telegram_chat_id,
+		message_thread_id: telegram_thread_id ? Number(telegram_thread_id) : undefined,
+		text: toTelegramHtml(data),
+		parse_mode: "HTML",
+		link_preview_options: { is_disabled: true },
+		disable_notification: silent,
+	});
+	/**
+	 * @type {GoogleAppsScript.URL_Fetch.URLFetchRequestOptions}
+	 */
+	const options = {
+		method: "post",
+		contentType: "application/json",
+		payload: payload,
+		muteHttpExceptions: true,
+	};
+	const response = UrlFetchApp.fetch(telegram_url, options);
+	if (response.getResponseCode() !== 200) {
+		Logger.log("Telegram request failed: " + response.getContentText());
+	}
+	return;
+}
+/**
+ * Escapes text for telegram's HTML parse mode, converts `code` spans and
+ * trims to telegram's 4096 character message limit.
+ * @param {string} data
+ * @returns {string}
+ */
+function toTelegramHtml(data) {
+	const max_length = 4096;
+	let text = data.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+	text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+	if (text.length > max_length) {
+		text = text.slice(0, max_length - 1) + "…";
+	}
+	return text;
 }
 /**
  * Toggles newsletter subscription
  */
 function toggleNewsletter() {
+	const newsletter_urls = [
+		"https://www.gog.com/account/save_newsletter_subscription/5353f0f4-3c06-11ee-b0fc-fa163ec9fc5f/0", // marketing
+		"https://www.gog.com/account/save_newsletter_subscription/6c5a3004-18f1-11ea-92a9-00163e4e09cc/0", // wishlist
+		"https://www.gog.com/account/save_newsletter_subscription/6c689b94-18f1-11ea-9c45-00163e4e09cc/0", // promotions and hot deals
+		"https://www.gog.com/account/save_newsletter_subscription/6c6ab0f0-18f1-11ea-b12a-00163e4e09cc/0", // releases
+	];
+	// https://www.gog.com/account/switch_marketing_consent_switch was unreliable.
 	/**
-	 * @type {GoogleAppsScript.URL_Fetch.URLFetchRequestOptions}
+	 * @type {GoogleAppsScript.URL_Fetch.URLFetchRequest[]}
 	 */
-	const options = {
+	const requests = newsletter_urls.map((url) => ({
+		url: url,
 		method: "post",
 		muteHttpExceptions: true,
 		headers: {
@@ -104,37 +227,52 @@ function toggleNewsletter() {
 			Referer: "https://www.gog.com/en/account/settings/subscriptions",
 			"Referrer-Policy": "strict-origin-when-cross-origin",
 		},
-	};
-	const newsletter_urls = [
-		"https://www.gog.com/account/save_newsletter_subscription/5353f0f4-3c06-11ee-b0fc-fa163ec9fc5f/0", // marketing
-		"https://www.gog.com/account/save_newsletter_subscription/6c5a3004-18f1-11ea-92a9-00163e4e09cc/0", // wishlist
-		"https://www.gog.com/account/save_newsletter_subscription/6c689b94-18f1-11ea-9c45-00163e4e09cc/0", // promotions and hot deals
-		"https://www.gog.com/account/save_newsletter_subscription/6c6ab0f0-18f1-11ea-b12a-00163e4e09cc/0", // releases
-	];
-	// https://www.gog.com/account/switch_marketing_consent_switch was unreliable.
-	Promise.all(newsletter_urls.map((url) => UrlFetchApp.fetch(url, options).getResponseCode()))
-		.then((responses) => {
-			responses.map((response, index) => {
-				if (response !== 200) sendMessage("There is a problem with newsletter subscription: " + index);
-			});
-		})
-		.catch((error) => {
-			Logger.log(error);
-		});
+	}));
+	const responses = UrlFetchApp.fetchAll(requests);
+	responses.forEach((response, index) => {
+		if (response.getResponseCode() !== 200) log_all("There is a problem with newsletter subscription: " + index);
+	});
 	return;
+}
+/**
+ * Sends a test notification to every enabled channel. Run this manually from the editor
+ * to verify your webhook / telegram setup without waiting for a giveaway.
+ */
+function testNotification() {
+	if (!isDiscordReady() && !isTelegramReady()) {
+		Logger.log("No notification channel is ready, check globalConfig and your script properties.");
+		return;
+	}
+	Logger.log("Sending test notification to: " + [isDiscordReady() && "discord", isTelegramReady() && "telegram"].filter(Boolean).join(", "));
+	log_all("Claimed a game! (this is a test message from `testNotification`)", true);
+	log_all("Refreshed cookies successfully. (test)");
+	sendLogs();
+	Logger.log("Done, check your chat.");
 }
 /**
  * Main function supposed to be run in triggers.
  */
 function main() {
-	if (!webhook_url) {
-		Logger.log("You didn't specify webhook.");
-		return;
+	if (globalConfig.discord.enabled && !isDiscordReady()) {
+		log_all('Discord is enabled but the "webhook" script property is missing, skipping discord.');
+	}
+	if (globalConfig.telegram.enabled && !isTelegramReady()) {
+		log_all('Telegram is enabled but the "telegram_token" or "telegram_chat_id" script property is missing, skipping telegram.');
+	}
+	if (!isDiscordReady() && !isTelegramReady()) {
+		Logger.log("No notification channel is enabled, you will only see results in this log.");
 	}
 
-	if (!cookies) {
-		Logger.log("You didn't specify cookies.");
-		return;
+	try {
+		if (!cookies) {
+			log_all("You didn't specify cookies.");
+			return;
+		}
+		fetchClaim();
+	} catch (error) {
+		log_all("Script failed: " + error);
+		throw error;
+	} finally {
+		sendLogs();
 	}
-	fetchClaim();
 }
