@@ -16,6 +16,7 @@ const telegram_token = script_properties.getProperty("telegram_token");
 const telegram_chat_id = script_properties.getProperty("telegram_chat_id");
 const telegram_thread_id = script_properties.getProperty("telegram_thread_id"); // optional, topic id in groups with topics enabled
 const claim_url = "https://www.gog.com/giveaway/claim";
+const homepage_url = "https://www.gog.com/en/";
 /** Waits between tries when GOG doesn't answer or is overloaded. */
 const retry_delays_ms = [2000, 5000, 10000];
 const user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36";
@@ -91,6 +92,38 @@ function fetchWithRetry(url, options) {
 	}
 }
 /**
+ * Reads the running giveaway from the data GOG embeds in its homepage.
+ * @param {string} html
+ * @returns {{ title: string } | undefined}
+ */
+function parseGiveaway(html) {
+	const match = /<script id="gogcom-store-state" type="application\/json">([\s\S]*?)<\/script>/.exec(html);
+	if (!match) return undefined;
+	const entries = Object.entries(JSON.parse(match[1])).map(([key, value]) => ({ path: key.split("?")[0], body: value?.body }));
+	const page = entries.find(({ path }) => /\/v1\/pages\/[^/]+$/.test(path));
+	const section = page?.body?.sections?.find((item) => item.sectionType === "GIVEAWAY_SECTION");
+	if (!section) return undefined;
+	const giveaway = entries.find(({ path }) => path.endsWith(`/sections/${section.sectionId}`))?.body?.properties;
+	if (!giveaway?.product?.title) return undefined;
+	if (Date.parse(giveaway.endDate) <= Date.now()) return undefined; // an old giveaway still on the page
+	return { title: giveaway.product.title };
+}
+/**
+ * Looks up the running giveaway. Never throws: its title is only a nicety.
+ * @returns {{ title: string } | undefined}
+ */
+function lookUpGiveaway() {
+	try {
+		const response = fetchWithRetry(homepage_url, { headers: { "User-Agent": user_agent }, muteHttpExceptions: true });
+		const giveaway = parseGiveaway(response.getContentText());
+		if (giveaway) return giveaway;
+		Logger.log("Couldn't find the giveaway on GOG's homepage.");
+	} catch (error) {
+		Logger.log("Couldn't look up the giveaway: " + error);
+	}
+	return undefined;
+}
+/**
  * Makes a request to claim url and logs the outcome.
  */
 function fetchClaim() {
@@ -119,10 +152,12 @@ function fetchClaim() {
 		case 401:
 			log_all("Got: `Unauthorized` response please reinput your tokens.", true);
 			break;
-		case 201:
-			log_all("Claimed a game!", true);
+		case 201: {
+			const giveaway = lookUpGiveaway();
+			log_all(`Claimed: ${giveaway?.title ?? "a game!"}`, true);
 			toggleNewsletter();
 			break;
+		}
 		default:
 			log_all(`Got: \`Unexpected\` please report this issue at github repo\nCode: ${response_code}\nResponse: ${response_str.slice(0, 500)}`, true); // an error page can exceed Discord's 2000 character limit
 			break;
@@ -268,6 +303,7 @@ function toggleNewsletter() {
 /**
  * Sends a test notification to every enabled channel. Run this manually from the editor
  * to verify your webhook / telegram setup without waiting for a giveaway.
+ * Shows the current giveaway's title when there is one.
  */
 function testNotification() {
 	if (!isDiscordReady() && !isTelegramReady()) {
@@ -275,7 +311,8 @@ function testNotification() {
 		return;
 	}
 	Logger.log("Sending test notification to: " + [isDiscordReady() && "discord", isTelegramReady() && "telegram"].filter(Boolean).join(", "));
-	log_all("Claimed a game! (this is a test message from `testNotification`)", true);
+	const giveaway = lookUpGiveaway();
+	log_all(`Claimed: ${giveaway?.title ?? "a game!"} (this is a test message from \`testNotification\`)`, true);
 	log_all("Refreshed cookies successfully. (test)");
 	sendLogs();
 	Logger.log("Done, check your chat.");
