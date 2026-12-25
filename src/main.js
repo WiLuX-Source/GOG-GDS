@@ -49,17 +49,23 @@ function sendLogs() {
 	sendMessage(message, notify);
 }
 /**
- * Extracts cookies from a Set-Cookie header.
- * @param {string | string[]} setCookieHeader
- * @returns {string | undefined}
+ * Merges the cookies from a Set-Cookie header into the saved ones, so a cookie
+ * GOG didn't send again (such as the login) is kept.
+ * @param {string} savedCookies
+ * @param {string | string[] | undefined} setCookieHeader a string when GOG sets only one cookie
+ * @returns {string | undefined} undefined when GOG didn't send any cookies
  */
-function extractCookies(setCookieHeader) {
-	if (Array.isArray(setCookieHeader)) {
-		let cookieString = "csrf=true;";
-		cookieString += setCookieHeader.map((header) => header.split(";")[0]).join("; ");
-		return cookieString;
-	}
-	return undefined;
+function mergeCookies(savedCookies, setCookieHeader) {
+	if (!setCookieHeader || setCookieHeader.length === 0) return undefined;
+	const jar = new Map([["csrf", "true"]]);
+	const headers = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
+	const pairs = [...savedCookies.split(";"), ...headers.map((header) => header.split(";")[0])];
+	pairs.forEach((pair) => {
+		const separator = pair.indexOf("=");
+		if (separator < 1) return;
+		jar.set(pair.slice(0, separator).trim(), pair.slice(separator + 1).trim());
+	});
+	return [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
 }
 /**
  * Makes a request to claim url and logs the outcome.
@@ -98,7 +104,9 @@ function fetchClaim() {
 			log_all(`Got: \`Unexpected\` please report this issue at github repo\nCode: ${response_code}\nResponse: ${response_str}`);
 			break;
 	}
-	let cookies_new = extractCookies(response_cookies);
+	// Any other answer may come with signed-out cookies, which would replace a working login.
+	if (![201, 404, 409].includes(response_code)) return;
+	let cookies_new = mergeCookies(cookies, response_cookies);
 	if (!cookies_new) {
 		log_all("Couldn't refresh cookies.");
 		return;
