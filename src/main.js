@@ -27,6 +27,11 @@ const user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 const log_buffer = [];
 /** Set when at least one line of the run was logged with notify = true. */
 let notify_run = false;
+/**
+ * Banner of the game claimed in this run, shown with the report.
+ * @type {string | undefined}
+ */
+let banner_url;
 
 /**
  * Logs a message to the execution log and queues it for the end-of-run report.
@@ -49,7 +54,7 @@ function sendLogs() {
 	const notify = notify_run;
 	log_buffer.length = 0;
 	notify_run = false;
-	sendMessage(message, notify);
+	sendMessage(message, notify, banner_url);
 }
 /**
  * Merges the cookies from a Set-Cookie header into the saved ones, so a cookie
@@ -94,7 +99,7 @@ function fetchWithRetry(url, options) {
 /**
  * Reads the running giveaway from the data GOG embeds in its homepage.
  * @param {string} html
- * @returns {{ title: string } | undefined}
+ * @returns {{ title: string, banner: string | undefined } | undefined}
  */
 function parseGiveaway(html) {
 	const match = /<script id="gogcom-store-state" type="application\/json">([\s\S]*?)<\/script>/.exec(html);
@@ -106,11 +111,11 @@ function parseGiveaway(html) {
 	const giveaway = entries.find(({ path }) => path.endsWith(`/sections/${section.sectionId}`))?.body?.properties;
 	if (!giveaway?.product?.title) return undefined;
 	if (Date.parse(giveaway.endDate) <= Date.now()) return undefined; // an old giveaway still on the page
-	return { title: giveaway.product.title };
+	return { title: giveaway.product.title, banner: giveaway.product.coverHorizontal };
 }
 /**
- * Looks up the running giveaway. Never throws: its title is only a nicety.
- * @returns {{ title: string } | undefined}
+ * Looks up the running giveaway. Never throws: its title and banner are only a nicety.
+ * @returns {{ title: string, banner: string | undefined } | undefined}
  */
 function lookUpGiveaway() {
 	try {
@@ -154,6 +159,7 @@ function fetchClaim() {
 			break;
 		case 201: {
 			const giveaway = lookUpGiveaway();
+			banner_url = giveaway?.banner;
 			log_all(`Claimed: ${giveaway?.title ?? "a game!"}`, true);
 			toggleNewsletter();
 			break;
@@ -193,21 +199,24 @@ function isTelegramReady() {
  * Messages use Discord-style markdown; inline `code` spans are converted for Telegram.
  * @param {string} data
  * @param {boolean} [notify=true] whether the message should trigger a push notification
+ * @param {string} [banner] url of an image to show with the message
  */
-function sendMessage(data, notify = true) {
-	if (isDiscordReady() && notify) sendDiscordMessage(data);
-	if (isTelegramReady()) sendTelegramMessage(data, !notify);
+function sendMessage(data, notify = true, banner = undefined) {
+	if (isDiscordReady() && notify) sendDiscordMessage(data, banner);
+	if (isTelegramReady()) sendTelegramMessage(data, !notify, banner);
 	return;
 }
 /**
  * Sends a message to discord webhook.
  * @param {string} data
+ * @param {string} [banner] url of an image to show below the message
  */
-function sendDiscordMessage(data) {
+function sendDiscordMessage(data, banner) {
 	let payload = JSON.stringify({
 		username: globalConfig.discord.username,
 		avatar_url: globalConfig.discord.avatar_url,
 		content: data,
+		embeds: banner ? [{ image: { url: banner } }] : undefined,
 	});
 	/**
 	 * @type {GoogleAppsScript.URL_Fetch.URLFetchRequestOptions}
@@ -226,17 +235,19 @@ function sendDiscordMessage(data) {
 }
 /**
  * Sends a message to a telegram chat via the bot api.
+ * With a banner it is sent as a photo with a caption, or as plain text if telegram refuses the photo.
  * @param {string} data
  * @param {boolean} [silent=false] deliver without sound (telegram's disable_notification)
+ * @param {string} [banner] url of an image to show above the message
  */
-function sendTelegramMessage(data, silent = false) {
-	const telegram_url = `https://api.telegram.org/bot${telegram_token}/sendMessage`;
+function sendTelegramMessage(data, silent = false, banner = undefined) {
+	const telegram_url = `https://api.telegram.org/bot${telegram_token}/${banner ? "sendPhoto" : "sendMessage"}`;
+	const text = toTelegramHtml(data);
 	let payload = JSON.stringify({
 		chat_id: telegram_chat_id,
 		message_thread_id: telegram_thread_id ? Number(telegram_thread_id) : undefined,
-		text: toTelegramHtml(data),
+		...(banner ? { photo: banner, caption: text } : { text: text, link_preview_options: { is_disabled: true } }),
 		parse_mode: "HTML",
-		link_preview_options: { is_disabled: true },
 		disable_notification: silent,
 	});
 	/**
@@ -251,6 +262,7 @@ function sendTelegramMessage(data, silent = false) {
 	const response = UrlFetchApp.fetch(telegram_url, options);
 	if (response.getResponseCode() !== 200) {
 		Logger.log("Telegram request failed: " + response.getContentText());
+		if (banner) sendTelegramMessage(data, silent);
 	}
 	return;
 }
@@ -303,7 +315,7 @@ function toggleNewsletter() {
 /**
  * Sends a test notification to every enabled channel. Run this manually from the editor
  * to verify your webhook / telegram setup without waiting for a giveaway.
- * Shows the current giveaway's title when there is one.
+ * Shows the current giveaway's title and banner when there is one.
  */
 function testNotification() {
 	if (!isDiscordReady() && !isTelegramReady()) {
@@ -312,6 +324,7 @@ function testNotification() {
 	}
 	Logger.log("Sending test notification to: " + [isDiscordReady() && "discord", isTelegramReady() && "telegram"].filter(Boolean).join(", "));
 	const giveaway = lookUpGiveaway();
+	banner_url = giveaway?.banner;
 	log_all(`Claimed: ${giveaway?.title ?? "a game!"} (this is a test message from \`testNotification\`)`, true);
 	log_all("Refreshed cookies successfully. (test)");
 	sendLogs();
