@@ -30,8 +30,8 @@
 2. Select the editor and paste the content inside `src/main.js`
 3. At the top of the script edit `globalConfig` to switch notification channels on or off. Both can be enabled at once.
 
-   Each run's log is sent as one message. Telegram receives it every day, silently unless a game was claimed or your cookies expired.
-   Discord has no silent mode, so it only receives the message on those two occasions.
+   Each run's log is sent as one message. Telegram receives it every day, silently unless a game was claimed, your cookies expired or something failed.
+   Discord has no silent mode, so it only receives the message on those occasions.
 
    ```js
    const globalConfig = {

@@ -101,7 +101,7 @@ function fetchClaim() {
 			toggleNewsletter();
 			break;
 		default:
-			log_all(`Got: \`Unexpected\` please report this issue at github repo\nCode: ${response_code}\nResponse: ${response_str}`);
+			log_all(`Got: \`Unexpected\` please report this issue at github repo\nCode: ${response_code}\nResponse: ${response_str.slice(0, 500)}`, true); // an error page can exceed Discord's 2000 character limit
 			break;
 	}
 	// Any other answer may come with signed-out cookies, which would replace a working login.
@@ -273,12 +273,12 @@ function main() {
 
 	try {
 		if (!cookies) {
-			log_all("You didn't specify cookies.");
+			log_all("You didn't specify cookies.", true);
 			return;
 		}
 		fetchClaim();
 	} catch (error) {
-		log_all("Script failed: " + error);
+		log_all("Script failed: " + error, true);
 		throw error;
 	} finally {
 		sendLogs();
