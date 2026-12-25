@@ -16,6 +16,8 @@ const telegram_token = script_properties.getProperty("telegram_token");
 const telegram_chat_id = script_properties.getProperty("telegram_chat_id");
 const telegram_thread_id = script_properties.getProperty("telegram_thread_id"); // optional, topic id in groups with topics enabled
 const claim_url = "https://www.gog.com/giveaway/claim";
+/** Waits between tries when GOG doesn't answer or is overloaded. */
+const retry_delays_ms = [2000, 5000, 10000];
 const user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36";
 /**
  * Log lines collected during the run, sent by sendLogs() at the end of the run.
@@ -68,6 +70,27 @@ function mergeCookies(savedCookies, setCookieHeader) {
 	return [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
 }
 /**
+ * Fetches a url, trying again when there is no answer or GOG is overloaded (429 or 5xx).
+ * @param {string} url
+ * @param {GoogleAppsScript.URL_Fetch.URLFetchRequestOptions} options
+ * @returns {GoogleAppsScript.URL_Fetch.HTTPResponse}
+ */
+function fetchWithRetry(url, options) {
+	for (let attempt = 0; ; attempt++) {
+		const is_last = attempt >= retry_delays_ms.length;
+		try {
+			const response = UrlFetchApp.fetch(url, options);
+			const code = response.getResponseCode();
+			if (is_last || (code !== 429 && code < 500)) return response;
+			Logger.log(`${url} answered ${code}, trying again.`);
+		} catch (error) {
+			if (is_last) throw error;
+			Logger.log(`${url} didn't answer, trying again: ${error}`);
+		}
+		Utilities.sleep(retry_delays_ms[attempt]);
+	}
+}
+/**
  * Makes a request to claim url and logs the outcome.
  */
 function fetchClaim() {
@@ -82,7 +105,7 @@ function fetchClaim() {
 		},
 		muteHttpExceptions: true,
 	};
-	const response = UrlFetchApp.fetch(claim_url, options);
+	const response = fetchWithRetry(claim_url, options);
 	let response_str = response.getContentText();
 	let response_code = response.getResponseCode();
 	let response_cookies = response.getAllHeaders()["Set-Cookie"];
